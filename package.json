@@ -1,12 +1,18 @@
 {
   "name": "aprico-gen",
   "description": "Deterministic password generator library based on scrypt algorithm.",
-  "version": "1.1.1",
+  "version": "1.2.0",
   "main": "aprico-gen.js",
   "unpkg": "aprico-gen.min.js",
+  "files": [
+    "aprico-gen.js",
+    "aprico-gen.min.js",
+    "CHANGELOG.md",
+    "test/"
+  ],
   "scripts": {
-    "test": "mocha test/test.js",
-    "minify": "uglifyjs aprico-gen.js --verbose --comments /^!/ -m -c -o aprico-gen.min.js",
+    "test": "node --test --test-timeout=10000 \"test/*.js\"",
+    "minify": "terser aprico-gen.js --comments /^!/ -c -m -o aprico-gen.min.js",
     "prepublishOnly": "npm run minify && npm run test",
     "version": "npm run minify && npm run test && git add aprico-gen.min.js"
   },
@@ -29,7 +35,9 @@
     "scrypt-async": "^2.0.0"
   },
   "devDependencies": {
-    "mocha": "^8.1.3",
-    "uglify-es": ">=2.8.22"
+    "terser": "^5.49.0"
+  },
+  "engines": {
+    "node": ">=20"
   }
 }

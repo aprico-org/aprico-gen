@@ -13,7 +13,8 @@ const aprico = (()=> {
 	if (typeof scrypt !== 'function')
 		throw new Error("aprico requires scrypt-async-js library.");
 
-	const VERSION = "1.1.1";
+	// Keep in sync with package.json - test/test.js asserts they match.
+	const VERSION = "1.2.0";
 
 	const SCRYPT_COST = {
     	N: Math.pow(2,14),
@@ -31,19 +32,48 @@ const aprico = (()=> {
     	encoding: 'hex'
 	};
 
+	// These are positional tables, not character lists. _convert() treats an
+	// index as a digit value, so ANY edit here - reordering, adding, removing -
+	// changes every password and hash ID this library has ever produced.
+	//
+	// Load-bearing properties, all of them:
+	//
+	// 1. Order within each group. 'a' is digit 0 of letters, 'b' is digit 1,
+	//    and so on. Sorting or regrouping these strings rewrites every output.
+	// 2. Group sizes: 49 letters + 9 numbers + 5 symbols = base 63. The missing
+	//    l, I, O and 0 are omitted for legibility (see README), but they also
+	//    fix the base - restoring any of them changes it.
+	// 3. The order the groups are concatenated in, which differs by call site.
+	//    _hashToAlphabet() builds symbols+numbers+letters, its first-character
+	//    fixup uses symbols+numbers as a *source* table, and getHashId() uses
+	//    numbers+symbols+letters. Three different orders, each independently
+	//    load-bearing. Do not "unify" them.
+	// 4. '_' is index 0 of the main table, i.e. its zero digit. _convert drops
+	//    leading zeros, so '_' never appears at the start of a conversion group
+	//    and is about 19% underrepresented overall. See the "Note on
+	//    distribution" in README.md. This is known and deliberately not fixed:
+	//    padding the groups to a fixed width would change every password.
+	//
+	// Hidden coupling: _checkAndIterate() repeats the symbol set as a literal
+	// regex character class, /[!$\-+_]/, in two places. It is not derived from
+	// this object. Change ALPHABET.symbols without updating those regexes and
+	// the character-class check silently stops working - no error, just weaker
+	// passwords.
 	const ALPHABET = {
 		letters : 'abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ',
 		numbers : '123456789',
 		symbols : '_!$-+'
 	};
 
-	let options = {
+	const DEFAULT_OPTIONS = {
 		length : 20,
 		letters : true,
 		numbers : true,
 		symbols	: true,
 		variant : false
 	};
+
+	let options = Object.assign({}, DEFAULT_OPTIONS);
 
 
 	/**
@@ -152,6 +182,9 @@ const aprico = (()=> {
 			success = true;
 
 			// Check for...
+			// Note: the symbol class below repeats ALPHABET.symbols as a literal
+			// rather than deriving it. If you change ALPHABET.symbols, change
+			// both regexes on line 3 to match - a mismatch fails silently.
 			// 1. at least one uppercase, one lowecase letter, no letter repeated three times (eg. aaa)
 			if ( options.letters && ( !/[a-z]/.test(results.pass) || !/[A-Z]/.test(results.pass) || /([A-z])\1{2}/.test(results.pass) ) ) success = false;
 
@@ -186,8 +219,13 @@ const aprico = (()=> {
 	 */
 	const _checkOptions = (user_options) => {
 
+		// Start from defaults every call: `options` is module-level state, so
+		// merging in place let any option (notably `variant`) leak from one
+		// getPassword() call into the next.
+		options = Object.assign({}, DEFAULT_OPTIONS);
+
 		for (let opt in options)
-			if (user_options.hasOwnProperty(opt))
+			if (user_options.hasOwnProperty(opt) && user_options[opt] !== undefined)
 				options[opt] = user_options[opt];
 
 		options.letters = !!options.letters;
@@ -199,7 +237,11 @@ const aprico = (()=> {
 
 		options.length = +options.length;
 
-		if (typeof options.length !== 'number' || options.length < 4 || options.length > 40)
+		// Note: after the unary +, `typeof options.length` is always 'number' —
+		// including for NaN, whose comparisons are all false. A non-numeric
+		// length therefore used to pass validation and hang _checkAndIterate()
+		// in an unbreakable loop. Check for a finite integer instead.
+		if (!Number.isInteger(options.length) || options.length < 4 || options.length > 40)
 			throw new Error("Password length must be a number between 4 and 40.");
 
 	};
@@ -215,7 +257,9 @@ const aprico = (()=> {
 	 */
 	const getPassword = (password, service, hashId, user_options) => {
 
-		if (user_options) _checkOptions(user_options);
+		// Always run, so that omitting user_options means "use the documented
+		// defaults" rather than "silently reuse the previous call's options".
+		_checkOptions(user_options || {});
 
 		service = normalizeService(service);
 
@@ -258,6 +302,17 @@ const aprico = (()=> {
 		// We are converting ID to a hash more for convenience
 		// than security here.
 		let salt = Math.pow(id.length, (id.match(/[aeiou]/gi) || [0,0,0]).length)+'';
+		// The source table is the minimal set of characters String(Math.pow())
+		// can produce here: digits, ".", the "e+" of exponent notation, and the
+		// letters of "Infinity" with duplicates removed - "Infinity" deduplicated
+		// is exactly "Infity", since _convert only ever needs indexOf() to find
+		// one occurrence of each character. Verified minimal (19 characters, no
+		// duplicates) and complete (nothing Math.pow can emit is missing; "e-"
+		// cannot occur because neither base nor exponent is ever negative).
+		//
+		// Do NOT "correct" this to "Infinity": re-adding the duplicate letters
+		// shifts every subsequent character's index, which changes the salt and
+		// therefore every hash ID and every password derived from one.
 		salt = _convert(salt, '0123456789.e+Infity', ALPHABET.numbers+ALPHABET.symbols+ALPHABET.letters)+'';
 
 		//[debug] console.log('Hash ID salt',salt);
@@ -278,10 +333,17 @@ const aprico = (()=> {
 
 		service = service.trim().toLowerCase();
 
-		// Strip http(s)://
-		if (service.substring(0, 4) == 'http') {
-			service = service.substring(service.indexOf('://')+3, service.length);
-		}
+		// Strip any "scheme://" prefix.
+		//
+		// Until 1.2.0 this tested for the literal prefix "http" but cut using
+		// indexOf('://'), which returns -1 when there is no scheme - so
+		// "httpbin.org" lost two characters and became "tpbin.org". Schemes
+		// other than http were not stripped at all and fell through to the "/"
+		// split below, which reduced every one of them to the bare scheme, so
+		// "ftp://a.com" and "ftp://b.com" both became "ftp:" and shared a
+		// password. Both are fixed by matching the separator rather than the
+		// scheme name.
+		service = service.replace(/^[a-z][a-z0-9+.-]*:\/\//, '');
 
 		// if string contains any "/" take only the first part
 		if (service.indexOf('.') !== -1 && service.indexOf('/') !== -1) {
